@@ -2,6 +2,7 @@
 
 import ast
 from collections import defaultdict
+from copy import deepcopy
 
 from cylint.models import Finding, RuleMeta, Severity
 from cylint.rules import BaseRule, register_rule
@@ -32,31 +33,8 @@ class RepeatedActionsRule(BaseRule):
     )
 
     def check(self, tree: ast.Module, tracker: DataFrameTracker, filepath: str) -> list[Finding]:
-        actions: dict[str, list[tuple[str, int]]] = defaultdict(list)
-
-        for node in _walk_ordered(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            if not isinstance(func, ast.Attribute):
-                continue
-
-            method = func.attr
-            root = find_root_name(func.value)
-            if root is None or not tracker.is_tracked(root):
-                continue
-
-            # Skip cache/persist — not actions, tracker handles cache status
-            if method in CACHE_METHODS:
-                continue
-
-            # Skip debug methods — CY012 handles these
-            if method in DEBUG_ACTIONS:
-                continue
-
-            # Record terminal action
-            if method in TERMINAL_ACTIONS:
-                actions[root].append((method, node.lineno))
+        path_actions = _collect_path_actions(tree.body, tracker)
+        actions = _merge_path_actions(path_actions)
 
         # Emit findings
         findings = []
@@ -95,8 +73,93 @@ class RepeatedActionsRule(BaseRule):
         return findings
 
 
-def _walk_ordered(tree: ast.AST) -> list[ast.AST]:
-    """Walk AST nodes in approximate source order (by line number)."""
-    nodes = list(ast.walk(tree))
+def _collect_path_actions(
+    statements: list[ast.stmt],
+    tracker: DataFrameTracker,
+    states: list[dict[str, list[tuple[str, int]]]] | None = None,
+) -> list[dict[str, list[tuple[str, int]]]]:
+    """Collect terminal actions for each possible execution path."""
+    if states is None:
+        states = [{}]
+
+    current_states = states
+    for stmt in statements:
+        if isinstance(stmt, ast.If):
+            then_states = _collect_path_actions(stmt.body, tracker, _copy_states(current_states))
+            else_body = stmt.orelse or []
+            else_states = _collect_path_actions(else_body, tracker, _copy_states(current_states))
+            current_states = then_states + else_states
+            continue
+
+        stmt_actions = _collect_statement_actions(stmt, tracker)
+        if not stmt_actions:
+            continue
+
+        for state in current_states:
+            for root, acts in stmt_actions.items():
+                state.setdefault(root, []).extend(acts)
+
+    return current_states
+
+
+def _collect_statement_actions(
+    statement: ast.stmt,
+    tracker: DataFrameTracker,
+) -> dict[str, list[tuple[str, int]]]:
+    """Collect terminal actions from a single non-branch statement."""
+    actions: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for node in _walk_statement_ordered(statement):
+        if not isinstance(node, ast.Call):
+            continue
+
+        func = node.func
+        if not isinstance(func, ast.Attribute):
+            continue
+
+        method = func.attr
+        root = find_root_name(func.value)
+        if root is None or not tracker.is_tracked(root):
+            continue
+
+        if method in CACHE_METHODS or method in DEBUG_ACTIONS:
+            continue
+
+        if method in TERMINAL_ACTIONS:
+            actions[root].append((method, node.lineno))
+
+    return actions
+
+
+def _merge_path_actions(
+    states: list[dict[str, list[tuple[str, int]]]],
+) -> dict[str, list[tuple[str, int]]]:
+    """Keep the action sequence from the path with the most actions per DataFrame."""
+    merged: dict[str, list[tuple[str, int]]] = {}
+    for state in states:
+        for root, acts in state.items():
+            previous = merged.get(root)
+            if previous is None or len(acts) > len(previous):
+                merged[root] = acts
+    return merged
+
+
+def _copy_states(
+    states: list[dict[str, list[tuple[str, int]]]],
+) -> list[dict[str, list[tuple[str, int]]]]:
+    return deepcopy(states)
+
+
+def _walk_statement_ordered(statement: ast.AST) -> list[ast.AST]:
+    """Walk nodes for a statement without descending into nested if/else blocks."""
+    nodes: list[ast.AST] = []
+
+    def visit(node: ast.AST):
+        nodes.append(node)
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.If):
+                continue
+            visit(child)
+
+    visit(statement)
     nodes.sort(key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
     return nodes

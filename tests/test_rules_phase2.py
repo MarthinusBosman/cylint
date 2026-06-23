@@ -489,6 +489,31 @@ df.write.csv("s3://csv-out")
 """, "CY014")
         self.assertEqual(findings[0].action_count, 2)
 
+    def test_if_else_actions_no_finding(self):
+        """Mutually exclusive branches should not count as repeated actions."""
+        self.assert_no_findings("""
+df = spark.table("orders")
+if should_collect:
+    rows = df.collect()
+else:
+    total = df.count()
+""", "CY014")
+
+    def test_nested_if_elif_else_actions_no_finding(self):
+        """Nested mutually exclusive branches should not count as repeated actions."""
+        self.assert_no_findings("""
+df = spark.table("orders")
+if mode == "collect":
+    rows = df.collect()
+elif mode == "count":
+    if include_sample:
+        total = df.count()
+    else:
+        first_rows = df.take(10)
+else:
+    head_rows = df.head(5)
+""", "CY014")
+
     def test_cache_on_different_variable_fires(self):
         """Cache on a different variable should not suppress."""
         findings = self.assert_rule_found("""
